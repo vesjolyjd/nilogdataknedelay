@@ -91,6 +91,14 @@ class MyExtension : BurpExtension {
     private val trackedRequestKeys =
         ConcurrentHashMap.newKeySet<String>()
 
+    private val trackedRequestStoreLock = Any()
+
+    private val trackedRequestKeysByIdentity =
+        java.util.IdentityHashMap<TrackedRequest, String>()
+
+    private val totalTrackedRequests =
+        AtomicInteger(0)
+
     private val crossAccountInFlightKeys =
         ConcurrentHashMap.newKeySet<String>()
 
@@ -99,6 +107,9 @@ class MyExtension : BurpExtension {
 
     private val crossAccountReplayQueuedKeys =
         ConcurrentHashMap.newKeySet<String>()
+
+    private val crossAccountReplayTriggeredStates =
+        ConcurrentHashMap<String, String>()
 
     private enum class CrossAccountCheckResult {
         COMPLETED,
@@ -334,6 +345,7 @@ class MyExtension : BurpExtension {
     )
 
     companion object {
+        private const val MAX_TRACKED_REQUESTS = 3
         private const val MAX_AUTH_PROFILES_PER_ORIGIN = 2
 
         val currentInstance: MyExtension?
@@ -380,6 +392,51 @@ class MyExtension : BurpExtension {
         }
 
         api.http().registerHttpHandler(object : HttpHandler {
+            private fun rememberTrackedRequest(
+                requestKey: String,
+                tracked: TrackedRequest
+            ): Boolean {
+                return synchronized(trackedRequestStoreLock) {
+
+                    if (!trackedRequestKeys.add(requestKey)) {
+                        return@synchronized false
+                    }
+
+                    trackedRequests.add(tracked)
+
+                    trackedRequestKeysByIdentity[tracked] = requestKey
+
+                    totalTrackedRequests.incrementAndGet()
+
+                    while (trackedRequests.size > MAX_TRACKED_REQUESTS) {
+                        val removed = trackedRequests.removeAt(0)
+
+                        val removedKey =
+                            trackedRequestKeysByIdentity.remove(removed)
+
+                        if (removedKey != null) {
+                            trackedRequestKeys.remove(removedKey)
+                        }
+
+                        // Удаляем завершённое состояние только тогда,
+                        // когда больше нет сохранённых запросов этого URL.
+                        val crossAccountKey =
+                            "${removed.method.uppercase()} " +
+                                    removed.url.substringBefore("#")
+
+                        val stillTracked = trackedRequests.any {
+                            "${it.method.uppercase()} " +
+                                    it.url.substringBefore("#") == crossAccountKey
+                        }
+
+                        if (!stillTracked) {
+                            crossAccountCompletedStates.remove(crossAccountKey)
+                        }
+                    }
+
+                    true
+                }
+            }
 
             override fun handleHttpRequestToBeSent(
                 requestToBeSent: HttpRequestToBeSent
@@ -438,17 +495,6 @@ class MyExtension : BurpExtension {
                     // авторизованных запросов, которые не являются IDOR-кандидатами.
                     val origin = requestOrigin(url)
 
-                    val profilesBeforeCapture =
-                        if (origin != null) {
-                            synchronized(profileCaptureLock) {
-                                ScannerConfig.testAuthProfiles.count {
-                                    it.origin == origin
-                                }
-                            }
-                        } else {
-                            0
-                        }
-
                     val capturedProfile = if (hasAuthentication) {
                         captureAuthenticatedProfile(
                             requestToBeSent,
@@ -459,23 +505,25 @@ class MyExtension : BurpExtension {
                     }
 
                     if (origin != null && capturedProfile != null) {
-                        val profilesAfterCapture =
-                            synchronized(profileCaptureLock) {
-                                ScannerConfig.testAuthProfiles.count {
-                                    it.origin == origin
-                                }
+                        val profileState = crossAccountProfileState(origin)
+
+                        if (profileState == null) {
+                            crossAccountReplayTriggeredStates.remove(origin)
+                        } else {
+                            val previousState =
+                                crossAccountReplayTriggeredStates.put(
+                                    origin,
+                                    profileState
+                                )
+
+                            if (previousState != profileState) {
+                                api.logging().logToOutput(
+                                    "[SESSION-CAPTURE] Пара профилей готова. " +
+                                            "Запускается проверка накопленных запросов: $origin"
+                                )
+
+                                scheduleCrossAccountReplay(api, origin)
                             }
-
-                        if (
-                            profilesBeforeCapture < 2 &&
-                            profilesAfterCapture >= 2
-                        ) {
-                            api.logging().logToOutput(
-                                "[SESSION-CAPTURE] Второй профиль готов. " +
-                                        "Запускается повторная проверка накопленных запросов: $origin"
-                            )
-
-                            scheduleCrossAccountReplay(api, origin)
                         }
                     }
 
@@ -516,8 +564,7 @@ class MyExtension : BurpExtension {
                         val requestKey =
                             "${tracked.method} ${tracked.url}#$sessionFingerprint"
 
-                        if (trackedRequestKeys.add(requestKey)) {
-                            trackedRequests.add(tracked)
+                        if (rememberTrackedRequest(requestKey, tracked)) {
 
                             api.logging().logToOutput(
                                 "[INFO] Целевой запрос сохранен: " +
@@ -813,7 +860,7 @@ class MyExtension : BurpExtension {
 
                     if (idleRounds >= 2) {
                         dashboard.finalizeScanStatus(
-                            trackedRequests.size
+                            totalTrackedRequests.get()
                         )
 
                         hadActiveSessions = false
@@ -2987,9 +3034,8 @@ class MyExtension : BurpExtension {
 
                 val responseContentType =
                     response.headerValue("Content-Type")
-                        ?.substringBefore(";")
-                        ?.trim()
-                        .orEmpty()
+                        .substringBefore(";")
+                        .trim()
 
                 // Не записываем содержимое ответа и значения токенов в лог.
                 api.logging().logToOutput(
@@ -2997,9 +3043,8 @@ class MyExtension : BurpExtension {
                             "Profile: ${profile.displayName} | " +
                             "Authorization configured: " +
                             "${profile.authorization.isNotBlank()} | " +
-                            "Authorization exact match: $authorizationMatches | " +
                             "Cookie configured: ${profile.cookie.isNotBlank()} | " +
-                            "Cookie exact match: $cookieMatches | " +
+                            "Credentials exact match: true | " +
                             "HTTP: ${response.statusCode()} | " +
                             "Content-Type: $responseContentType | " +
                             "Response bytes: " +
@@ -5032,7 +5077,7 @@ class MyExtension : BurpExtension {
                                         publishNucleiPrometheusIssue(
                                             api = api,
                                             matchedAt = matchedAt,
-                                            verification = metricsVerification!!
+                                            verification = metricsVerification
                                         )
 
                                         api.logging().logToOutput(
