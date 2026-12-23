@@ -99,17 +99,8 @@ class MyExtension : BurpExtension {
     private val totalTrackedRequests =
         AtomicInteger(0)
 
-    private val crossAccountInFlightKeys =
-        ConcurrentHashMap.newKeySet<String>()
-
-    private val crossAccountCompletedStates =
-        ConcurrentHashMap<String, String>()
-
-    private val crossAccountReplayQueuedKeys =
-        ConcurrentHashMap.newKeySet<String>()
-
-    private val crossAccountReplayTriggeredStates =
-        ConcurrentHashMap<String, String>()
+    private val crossAccountQueueManager =
+        CrossAccountQueueManager()
 
     private enum class CrossAccountCheckResult {
         COMPLETED,
@@ -345,7 +336,7 @@ class MyExtension : BurpExtension {
     )
 
     companion object {
-        private const val MAX_TRACKED_REQUESTS = 3
+        private const val MAX_TRACKED_REQUESTS = 500
         private const val MAX_AUTH_PROFILES_PER_ORIGIN = 2
 
         val currentInstance: MyExtension?
@@ -430,7 +421,9 @@ class MyExtension : BurpExtension {
                         }
 
                         if (!stillTracked) {
-                            crossAccountCompletedStates.remove(crossAccountKey)
+                            crossAccountQueueManager.forgetCompletedState(
+                                crossAccountKey
+                            )
                         }
                     }
 
@@ -505,18 +498,15 @@ class MyExtension : BurpExtension {
                     }
 
                     if (origin != null && capturedProfile != null) {
-                        val profileState = crossAccountProfileState(origin)
+                        if (origin != null && capturedProfile != null) {
+                            val profileState = crossAccountProfileState(origin)
 
-                        if (profileState == null) {
-                            crossAccountReplayTriggeredStates.remove(origin)
-                        } else {
-                            val previousState =
-                                crossAccountReplayTriggeredStates.put(
-                                    origin,
-                                    profileState
+                            if (
+                                crossAccountQueueManager.shouldTriggerReplay(
+                                    origin = origin,
+                                    profileState = profileState
                                 )
-
-                            if (previousState != profileState) {
+                            ) {
                                 api.logging().logToOutput(
                                     "[SESSION-CAPTURE] Пара профилей готова. " +
                                             "Запускается проверка накопленных запросов: $origin"
@@ -1282,16 +1272,29 @@ class MyExtension : BurpExtension {
                 }
 
             if (identityMatch != null) {
+                val mergedCookie = cookie.ifBlank {
+                    identityMatch.cookie
+                }
+                val mergedAuthorization = authorization.ifBlank {
+                    identityMatch.authorization
+                }
+
+                val updatedFingerprint = calculateSessionFingerprint(
+                    origin,
+                    mergedCookie,
+                    mergedAuthorization
+                ) ?: fingerprint
+
+                val updatedMarkers = (identityMatch.identityMarkers + jwtMarkers)
+                    .filter { it.isNotBlank() }
+                    .distinctBy { it.trim().lowercase() }
+                    .toSet()
+
                 val updated = identityMatch.copy(
-                    cookie = cookie.ifBlank {
-                        identityMatch.cookie
-                    },
-                    authorization = authorization.ifBlank {
-                        identityMatch.authorization
-                    },
-                    sessionFingerprint = fingerprint,
-                    identityMarkers =
-                        identityMatch.identityMarkers + jwtMarkers
+                    cookie = mergedCookie,
+                    authorization = mergedAuthorization,
+                    sessionFingerprint = updatedFingerprint,
+                    identityMarkers = updatedMarkers
                 )
 
                 ScannerConfig.testAuthProfiles =
@@ -1314,15 +1317,29 @@ class MyExtension : BurpExtension {
                 }
 
             if (fingerprintMatch != null) {
+                val mergedCookie = cookie.ifBlank {
+                    fingerprintMatch.cookie
+                }
+                val mergedAuthorization = authorization.ifBlank {
+                    fingerprintMatch.authorization
+                }
+
+                val updatedFingerprint = calculateSessionFingerprint(
+                    origin,
+                    mergedCookie,
+                    mergedAuthorization
+                ) ?: fingerprint
+
+                val updatedMarkers = (fingerprintMatch.identityMarkers + jwtMarkers)
+                    .filter { it.isNotBlank() }
+                    .distinctBy { it.trim().lowercase() }
+                    .toSet()
+
                 val updated = fingerprintMatch.copy(
-                    cookie = cookie.ifBlank {
-                        fingerprintMatch.cookie
-                    },
-                    authorization = authorization.ifBlank {
-                        fingerprintMatch.authorization
-                    },
-                    identityMarkers =
-                        fingerprintMatch.identityMarkers + jwtMarkers
+                    cookie = mergedCookie,
+                    authorization = mergedAuthorization,
+                    sessionFingerprint = updatedFingerprint,
+                    identityMarkers = updatedMarkers
                 )
 
                 ScannerConfig.testAuthProfiles =
@@ -2746,26 +2763,18 @@ class MyExtension : BurpExtension {
             crossAccountProfileState(it)
         }
 
-        if (profileState == null) {
-            testCrossAccountAccess(
-                api = api,
-                tracked = tracked,
-                requestTemplate = requestTemplate
-            )
-            return
-        }
-
         val requestKey = crossAccountRequestKey(tracked)
 
         if (
-            crossAccountCompletedStates[requestKey] == profileState
+            !crossAccountQueueManager.tryStartCheck(
+                requestKey = requestKey,
+                profileState = profileState
+            )
         ) {
             return
         }
 
-        if (!crossAccountInFlightKeys.add(requestKey)) {
-            return
-        }
+        var completedProfileState: String? = null
 
         try {
             when (
@@ -2780,9 +2789,11 @@ class MyExtension : BurpExtension {
                         crossAccountProfileState(it)
                     }
 
-                    if (currentState == profileState) {
-                        crossAccountCompletedStates[requestKey] =
-                            profileState
+                    if (
+                        profileState != null &&
+                        currentState == profileState
+                    ) {
+                        completedProfileState = profileState
                     }
                 }
 
@@ -2802,7 +2813,10 @@ class MyExtension : BurpExtension {
                         "${tracked.url} | ${e.javaClass.simpleName}"
             )
         } finally {
-            crossAccountInFlightKeys.remove(requestKey)
+            crossAccountQueueManager.finishCheck(
+                requestKey = requestKey,
+                completedProfileState = completedProfileState
+            )
         }
     }
 
@@ -2810,19 +2824,21 @@ class MyExtension : BurpExtension {
         api: MontoyaApi,
         origin: String
     ) {
-        val candidates = trackedRequests
-            .filter { request ->
-                requestOrigin(request.url) == origin &&
-                        isCrossAccountCandidate(request)
-            }
-            .distinctBy { request ->
-                crossAccountRequestKey(request)
-            }
+        val candidates = synchronized(trackedRequestStoreLock) {
+            trackedRequests
+                .filter { request ->
+                    requestOrigin(request.url) == origin &&
+                            isCrossAccountCandidate(request)
+                }
+                .distinctBy { request ->
+                    crossAccountRequestKey(request)
+                }
+        }
 
         for (tracked in candidates) {
             val replayKey = crossAccountRequestKey(tracked)
 
-            if (!crossAccountReplayQueuedKeys.add(replayKey)) {
+            if (!crossAccountQueueManager.tryQueueReplay(replayKey)) {
                 continue
             }
 
@@ -2864,7 +2880,7 @@ class MyExtension : BurpExtension {
                                     "${tracked.url} | ${e.javaClass.simpleName}"
                         )
                     } finally {
-                        crossAccountReplayQueuedKeys.remove(replayKey)
+                        crossAccountQueueManager.finishReplayQueue(replayKey)
 
                         activeSessions.remove(sessionKey)
 
@@ -2876,7 +2892,7 @@ class MyExtension : BurpExtension {
                     }
                 }
             } catch (e: RejectedExecutionException) {
-                crossAccountReplayQueuedKeys.remove(replayKey)
+                crossAccountQueueManager.finishReplayQueue(replayKey)
                 activeSessions.remove(sessionKey)
 
                 val remaining =
