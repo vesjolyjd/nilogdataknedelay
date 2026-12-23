@@ -91,6 +91,9 @@ class MyExtension : BurpExtension {
     private val trackedRequestKeys =
         ConcurrentHashMap.newKeySet<String>()
 
+    private val crossAccountReplayKeys =
+        ConcurrentHashMap.newKeySet<String>()
+
     private val loggedInfoLeaks =
         ConcurrentHashMap.newKeySet<String>()
 
@@ -421,6 +424,19 @@ class MyExtension : BurpExtension {
 
                     // Сначала собираем сессию. Это выполняется и для
                     // авторизованных запросов, которые не являются IDOR-кандидатами.
+                    val origin = requestOrigin(url)
+
+                    val profilesBeforeCapture =
+                        if (origin != null) {
+                            synchronized(profileCaptureLock) {
+                                ScannerConfig.testAuthProfiles.count {
+                                    it.origin == origin
+                                }
+                            }
+                        } else {
+                            0
+                        }
+
                     val capturedProfile = if (hasAuthentication) {
                         captureAuthenticatedProfile(
                             requestToBeSent,
@@ -428,6 +444,27 @@ class MyExtension : BurpExtension {
                         )
                     } else {
                         null
+                    }
+
+                    if (origin != null && capturedProfile != null) {
+                        val profilesAfterCapture =
+                            synchronized(profileCaptureLock) {
+                                ScannerConfig.testAuthProfiles.count {
+                                    it.origin == origin
+                                }
+                            }
+
+                        if (
+                            profilesBeforeCapture < 2 &&
+                            profilesAfterCapture >= 2
+                        ) {
+                            api.logging().logToOutput(
+                                "[SESSION-CAPTURE] Второй профиль готов. " +
+                                        "Запускается повторная проверка накопленных запросов: $origin"
+                            )
+
+                            scheduleCrossAccountReplay(api, origin)
+                        }
                     }
 
                     val hasPotentialIdentifiers =
@@ -2590,6 +2627,93 @@ class MyExtension : BurpExtension {
                     "Accessor: ${accessor.profileName} | " +
                     "URL: ${tracked.url}"
         )
+    }
+
+    private fun scheduleCrossAccountReplay(
+        api: MontoyaApi,
+        origin: String
+    ) {
+        val candidates = trackedRequests
+            .filter { request ->
+                requestOrigin(request.url) == origin &&
+                        isCrossAccountCandidate(request)
+            }
+            .distinctBy { request ->
+                "${request.method} ${request.url}"
+            }
+
+        for (tracked in candidates) {
+            val replayKey =
+                "${tracked.method} ${tracked.url}".lowercase()
+
+            if (!crossAccountReplayKeys.add(replayKey)) {
+                continue
+            }
+
+            val sessionKey =
+                "cross-account-replay:$replayKey:${System.nanoTime()}"
+
+            val latch = CountDownLatch(1)
+            activeSessions[sessionKey] = latch
+
+            val activeCount = activeScanCount.incrementAndGet()
+            dashboard.updateQueueSize(activeCount)
+
+            try {
+                idorExecutor.execute {
+                    try {
+                        if (!tracked.originalRequest.isInScope()) {
+                            return@execute
+                        }
+
+                        val cleanRequest =
+                            tracked.originalRequest
+                                .withRemovedHeader("If-None-Match")
+                                .withRemovedHeader("If-Modified-Since")
+                                .withUpdatedHeader("Cache-Control", "no-cache")
+
+                        api.logging().logToOutput(
+                            "[IDOR-CROSS-ACCOUNT] Повторная проверка " +
+                                    "после захвата второго профиля: ${tracked.url}"
+                        )
+
+                        testCrossAccountAccess(
+                            api = api,
+                            tracked = tracked,
+                            requestTemplate = cleanRequest
+                        )
+                    } catch (e: Exception) {
+                        crossAccountReplayKeys.remove(replayKey)
+
+                        api.logging().logToOutput(
+                            "[IDOR-CROSS-ACCOUNT] Ошибка повторной проверки: " +
+                                    "${tracked.url} | ${e.javaClass.simpleName}"
+                        )
+                    } finally {
+                        activeSessions.remove(sessionKey)
+
+                        val remaining =
+                            activeScanCount.decrementAndGet().coerceAtLeast(0)
+
+                        dashboard.updateQueueSize(remaining)
+                        latch.countDown()
+                    }
+                }
+            } catch (e: RejectedExecutionException) {
+                crossAccountReplayKeys.remove(replayKey)
+                activeSessions.remove(sessionKey)
+
+                val remaining =
+                    activeScanCount.decrementAndGet().coerceAtLeast(0)
+
+                dashboard.updateQueueSize(remaining)
+                latch.countDown()
+
+                api.logging().logToOutput(
+                    "[IDOR-CROSS-ACCOUNT] Очередь заполнена: ${tracked.url}"
+                )
+            }
+        }
     }
 
     private fun testCrossAccountAccess(
