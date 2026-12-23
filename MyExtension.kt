@@ -91,8 +91,20 @@ class MyExtension : BurpExtension {
     private val trackedRequestKeys =
         ConcurrentHashMap.newKeySet<String>()
 
-    private val crossAccountReplayKeys =
+    private val crossAccountInFlightKeys =
         ConcurrentHashMap.newKeySet<String>()
+
+    private val crossAccountCompletedStates =
+        ConcurrentHashMap<String, String>()
+
+    private val crossAccountReplayQueuedKeys =
+        ConcurrentHashMap.newKeySet<String>()
+
+    private enum class CrossAccountCheckResult {
+        COMPLETED,
+        RETRYABLE,
+        SKIPPED
+    }
 
     private val loggedInfoLeaks =
         ConcurrentHashMap.newKeySet<String>()
@@ -2629,6 +2641,124 @@ class MyExtension : BurpExtension {
         )
     }
 
+    private fun crossAccountRequestKey(
+        tracked: TrackedRequest
+    ): String {
+        return "${tracked.method.uppercase()} ${tracked.url.substringBefore("#")}"
+    }
+
+    private fun crossAccountProfileState(
+        origin: String
+    ): String? {
+        val profiles = synchronized(profileCaptureLock) {
+            ScannerConfig.testAuthProfiles
+                .filter {
+                    it.origin == origin && it.isConfigured
+                }
+                .take(MAX_AUTH_PROFILES_PER_ORIGIN)
+        }
+
+        if (profiles.size < 2) {
+            return null
+        }
+
+        val state = profiles
+            .sortedBy { it.id }
+            .joinToString("||") { profile ->
+                val markers = profile.identityMarkers
+                    .map { it.trim().lowercase() }
+                    .filter { it.isNotBlank() }
+                    .sorted()
+
+                "${profile.id}:${profile.sessionFingerprint}:" +
+                        markers.joinToString(",")
+            }
+
+        return MessageDigest.getInstance("SHA-256")
+            .digest(state.toByteArray(Charsets.UTF_8))
+            .joinToString("") {
+                "%02x".format(it.toInt() and 0xff)
+            }
+    }
+
+    private fun runCrossAccountCheck(
+        api: MontoyaApi,
+        tracked: TrackedRequest,
+        requestTemplate: HttpRequest
+    ) {
+        if (
+            !ScannerConfig.crossAccountIdorEnabled ||
+            !isCrossAccountCandidate(tracked)
+        ) {
+            return
+        }
+
+        val origin = requestOrigin(tracked.url)
+
+        val profileState = origin?.let {
+            crossAccountProfileState(it)
+        }
+
+        if (profileState == null) {
+            testCrossAccountAccess(
+                api = api,
+                tracked = tracked,
+                requestTemplate = requestTemplate
+            )
+            return
+        }
+
+        val requestKey = crossAccountRequestKey(tracked)
+
+        if (
+            crossAccountCompletedStates[requestKey] == profileState
+        ) {
+            return
+        }
+
+        if (!crossAccountInFlightKeys.add(requestKey)) {
+            return
+        }
+
+        try {
+            when (
+                testCrossAccountAccess(
+                    api = api,
+                    tracked = tracked,
+                    requestTemplate = requestTemplate
+                )
+            ) {
+                CrossAccountCheckResult.COMPLETED -> {
+                    val currentState = origin?.let {
+                        crossAccountProfileState(it)
+                    }
+
+                    if (currentState == profileState) {
+                        crossAccountCompletedStates[requestKey] =
+                            profileState
+                    }
+                }
+
+                CrossAccountCheckResult.RETRYABLE -> {
+                    api.logging().logToOutput(
+                        "[IDOR-CROSS-ACCOUNT] Проверка не завершена. " +
+                                "Повтор разрешён при следующем запросе: " +
+                                tracked.url
+                    )
+                }
+
+                CrossAccountCheckResult.SKIPPED -> Unit
+            }
+        } catch (e: Exception) {
+            api.logging().logToOutput(
+                "[IDOR-CROSS-ACCOUNT] Ошибка проверки: " +
+                        "${tracked.url} | ${e.javaClass.simpleName}"
+            )
+        } finally {
+            crossAccountInFlightKeys.remove(requestKey)
+        }
+    }
+
     private fun scheduleCrossAccountReplay(
         api: MontoyaApi,
         origin: String
@@ -2639,14 +2769,13 @@ class MyExtension : BurpExtension {
                         isCrossAccountCandidate(request)
             }
             .distinctBy { request ->
-                "${request.method} ${request.url}"
+                crossAccountRequestKey(request)
             }
 
         for (tracked in candidates) {
-            val replayKey =
-                "${tracked.method} ${tracked.url}".lowercase()
+            val replayKey = crossAccountRequestKey(tracked)
 
-            if (!crossAccountReplayKeys.add(replayKey)) {
+            if (!crossAccountReplayQueuedKeys.add(replayKey)) {
                 continue
             }
 
@@ -2677,19 +2806,19 @@ class MyExtension : BurpExtension {
                                     "после захвата второго профиля: ${tracked.url}"
                         )
 
-                        testCrossAccountAccess(
+                        runCrossAccountCheck(
                             api = api,
                             tracked = tracked,
                             requestTemplate = cleanRequest
                         )
                     } catch (e: Exception) {
-                        crossAccountReplayKeys.remove(replayKey)
-
                         api.logging().logToOutput(
                             "[IDOR-CROSS-ACCOUNT] Ошибка повторной проверки: " +
                                     "${tracked.url} | ${e.javaClass.simpleName}"
                         )
                     } finally {
+                        crossAccountReplayQueuedKeys.remove(replayKey)
+
                         activeSessions.remove(sessionKey)
 
                         val remaining =
@@ -2700,7 +2829,7 @@ class MyExtension : BurpExtension {
                     }
                 }
             } catch (e: RejectedExecutionException) {
-                crossAccountReplayKeys.remove(replayKey)
+                crossAccountReplayQueuedKeys.remove(replayKey)
                 activeSessions.remove(sessionKey)
 
                 val remaining =
@@ -2720,9 +2849,9 @@ class MyExtension : BurpExtension {
         api: MontoyaApi,
         tracked: TrackedRequest,
         requestTemplate: HttpRequest
-    ) {
+    ): CrossAccountCheckResult {
         if (!ScannerConfig.crossAccountIdorEnabled) {
-            return
+            return CrossAccountCheckResult.SKIPPED
         }
 
         if (!requestTemplate.isInScope()) {
@@ -2730,16 +2859,16 @@ class MyExtension : BurpExtension {
                 "[SCOPE] Cross-Account проверка пропущена: " +
                         "URL вне Burp Scope: ${tracked.url}"
             )
-            return
+            return CrossAccountCheckResult.SKIPPED
         }
 
         if (!isCrossAccountCandidate(tracked)) {
-            return
+            return CrossAccountCheckResult.SKIPPED
         }
 
         val targetOrigin =
             requestOrigin(tracked.url)
-                ?: return
+                ?: return CrossAccountCheckResult.SKIPPED
 
         val profiles =
             synchronized(profileCaptureLock) {
@@ -2778,11 +2907,13 @@ class MyExtension : BurpExtension {
                 "[IDOR-CROSS-ACCOUNT] Проверка пропущена: " +
                         "недостаточно настроенных профилей."
             )
-            return
+            return CrossAccountCheckResult.SKIPPED
         }
 
         val snapshots =
             mutableListOf<ProfileResourceSnapshot>()
+
+        var retryableFailure = false
 
         for (profile in profiles) {
             try {
@@ -2835,6 +2966,8 @@ class MyExtension : BurpExtension {
 
                 // Не отправляем запрос, если заголовки не совпали.
                 if (!cookieMatches || !authorizationMatches) {
+                    retryableFailure = true
+
                     api.logging().logToOutput(
                         "[CROSS-AUTH-DIAG] Профиль " +
                                 "${profile.displayName} пропущен: " +
@@ -2875,11 +3008,21 @@ class MyExtension : BurpExtension {
 
                 // Не используем ответ 401 для снимка,
                 // но сохраняем профиль для следующих запросов.
-                if (response.statusCode().toInt() == 401) {
+                val responseStatus = response.statusCode().toInt()
+
+                if (
+                    responseStatus == 401 ||
+                    responseStatus == 408 ||
+                    responseStatus == 425 ||
+                    responseStatus == 429 ||
+                    responseStatus in 500..599
+                ) {
+                    retryableFailure = true
+
                     api.logging().logToOutput(
-                        "[IDOR-CROSS-ACCOUNT] Профиль временно пропущен: " +
-                                "${profile.displayName} | HTTP 401. " +
-                                "Сессия сохранена."
+                        "[IDOR-CROSS-ACCOUNT] Временный ответ профиля: " +
+                                "${profile.displayName} | HTTP $responseStatus. " +
+                                "Повтор разрешён."
                     )
                     continue
                 }
@@ -2898,6 +3041,8 @@ class MyExtension : BurpExtension {
                 )
 
             } catch (e: Exception) {
+                retryableFailure = true
+
                 api.logging().logToOutput(
                     "[IDOR-CROSS-ACCOUNT] Ошибка запроса профиля " +
                             "${profile.displayName}: " +
@@ -2906,8 +3051,14 @@ class MyExtension : BurpExtension {
             }
         }
 
+
+
         if (snapshots.size < 2) {
-            return
+            return if (retryableFailure) {
+                CrossAccountCheckResult.RETRYABLE
+            } else {
+                CrossAccountCheckResult.COMPLETED
+            }
         }
 
         val snapshotSummary = snapshots.joinToString(" | ") { snapshot ->
@@ -2931,6 +3082,14 @@ class MyExtension : BurpExtension {
             snapshots.filter {
                 it.statusCode in 200..299
             }
+
+        if (successfulSnapshots.size < 2) {
+            return if (retryableFailure) {
+                CrossAccountCheckResult.RETRYABLE
+            } else {
+                CrossAccountCheckResult.COMPLETED
+            }
+        }
 
         // Для определения владельцев используем только профили,
         // которые успешно получили JSON-ответ от ресурса.
@@ -3042,6 +3201,7 @@ class MyExtension : BurpExtension {
                 }
             }
         }
+        return CrossAccountCheckResult.COMPLETED
     }
 
     // ================================================================
@@ -3907,7 +4067,7 @@ class MyExtension : BurpExtension {
             )
 
             if (ScannerConfig.crossAccountIdorEnabled) {
-                testCrossAccountAccess(
+                runCrossAccountCheck(
                     api = api,
                     tracked = tracked,
                     requestTemplate = cleanOriginalRequest
