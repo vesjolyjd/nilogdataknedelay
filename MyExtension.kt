@@ -3143,109 +3143,48 @@ class MyExtension : BurpExtension {
                 .map { it.profileId }
                 .toSet()
 
-        val markerOwners =
-            profiles
-                .filter { it.id in successfulProfileIds }
-                .flatMap { profile ->
-                    profile.identityMarkers.map { marker ->
-                        marker.trim().lowercase() to profile.id
-                    }
-                }
-                .filter { it.first.isNotBlank() }
-                .groupBy(
-                    keySelector = { it.first },
-                    valueTransform = { it.second }
+        val analyzerProfiles =
+            profiles.map { profile ->
+                CrossAccountIdorAnalyzer.ProfileIdentity(
+                    profileId = profile.id,
+                    identityMarkers = profile.identityMarkers
                 )
-                .filterValues { owners ->
-                    owners.distinct().size == 1
-                }
-                .mapValues { (_, owners) ->
-                    owners.first()
-                }
-
-        for (ownerSnapshot in successfulSnapshots) {
-            val ownOwnershipEvidence =
-                ownerSnapshot.ownershipFields
-                    .filterValues { value ->
-                        markerOwners[value.trim().lowercase()] ==
-                                ownerSnapshot.profileId
-                    }
-
-            for (accessorSnapshot in successfulSnapshots) {
-                if (
-                    accessorSnapshot.profileId ==
-                    ownerSnapshot.profileId
-                ) {
-                    continue
-                }
-
-                // Проверяем, что оба профиля получили один и тот же ресурс.
-                val sameResource =
-                    ownerSnapshot.resourceIdentifiers.any { (path, value) ->
-                        value.isNotBlank() &&
-                                accessorSnapshot.resourceIdentifiers[path]
-                                    ?.equals(
-                                        value,
-                                        ignoreCase = true
-                                    ) == true
-                    }
-
-                if (!sameResource) {
-                    continue
-                }
-
-                // Сравниваем значения чувствительных полей.
-                val sharedSensitiveData =
-                    ownerSnapshot.sensitiveFields.any { (path, value) ->
-                        value.isNotBlank() &&
-                                accessorSnapshot.sensitiveFields[path]
-                                    ?.equals(
-                                        value,
-                                        ignoreCase = true
-                                    ) == true
-                    }
-
-                // Подтверждение возможно только при совпадении ресурса
-                // и доказанного маркера его владельца.
-                val confirmedPath =
-                    ownOwnershipEvidence.entries
-                        .firstOrNull { (path, ownerMarker) ->
-                            accessorSnapshot.ownershipFields[path]
-                                ?.trim()
-                                ?.equals(
-                                    ownerMarker.trim(),
-                                    ignoreCase = true
-                                ) == true
-                        }
-                        ?.key
-
-                if (confirmedPath != null) {
-                    addCrossAccountFinding(
-                        api = api,
-                        tracked = tracked,
-                        owner = ownerSnapshot,
-                        accessor = accessorSnapshot,
-                        confirmedPath = confirmedPath,
-                        sharedSensitiveData = sharedSensitiveData
-                    )
-
-                    continue
-                }
-
-                // Если ресурс и чувствительные данные совпали,
-                // но владелец не установлен однозначно — только Potential.
-                if (sharedSensitiveData) {
-                    addCrossAccountFinding(
-                        api = api,
-                        tracked = tracked,
-                        owner = ownerSnapshot,
-                        accessor = accessorSnapshot,
-                        confirmedPath = null,
-                        sharedSensitiveData = true
-                    )
-                }
             }
+
+        val analyzerSnapshots =
+            successfulSnapshots.map { snapshot ->
+                CrossAccountIdorAnalyzer.SnapshotEvidence(
+                    profileId = snapshot.profileId,
+                    ownershipFields = snapshot.ownershipFields,
+                    resourceIdentifiers = snapshot.resourceIdentifiers,
+                    sensitiveFields = snapshot.sensitiveFields
+                )
+            }
+
+        val decisions = CrossAccountIdorAnalyzer.analyze(
+            profiles = analyzerProfiles,
+            successfulProfileIds = successfulProfileIds,
+            snapshots = analyzerSnapshots
+        )
+
+        for (decision in decisions) {
+
+            val ownerSnapshot =
+                successfulSnapshots[decision.ownerSnapshotIndex]
+
+            val accessorSnapshot =
+                successfulSnapshots[decision.accessorSnapshotIndex]
+
+            addCrossAccountFinding(
+                api = api,
+                tracked = tracked,
+                owner = ownerSnapshot,
+                accessor = accessorSnapshot,
+                confirmedPath = decision.confirmedPath,
+                sharedSensitiveData = decision.sharedSensitiveData
+            )
         }
+
         return CrossAccountCheckResult.COMPLETED
     }
 
